@@ -107,7 +107,7 @@ public class CommandUtils {
         if (matcher.matches()) {
             String num = matcher.group(1);
             String currentSuffix = matcher.group(2);
-            List<String> suffixes = Arrays.asList("s", "m", "h", "d", "t", "sec", "min", "hr", "day", "tick", "seconds", "minutes", "hours", "days", "ticks");
+            List<String> suffixes = Arrays.asList("ms", "s", "m", "h", "d", "t", "sec", "min", "hr", "day", "tick", "seconds", "minutes", "hours", "days", "ticks");
             for (String suffix : suffixes) {
                 if (suffix.startsWith(currentSuffix)) {
                     builder.suggest(num + suffix);
@@ -135,6 +135,8 @@ public class CommandUtils {
             case "h", "hr", "hrs", "hour", "hours" -> Math.round(value * 72000);
             case "m", "min", "mins", "minute", "minutes" -> Math.round(value * 1200);
             case "s", "sec", "secs", "second", "seconds" -> Math.round(value * 20);
+            // A tick is 50 ms, so milliseconds are rounded to the nearest tick.
+            case "ms" -> Math.round(value / 50);
             case "t", "tick", "ticks", "" -> Math.round(value);
             default -> throw new IllegalArgumentException("Unknown time unit: " + suffix);
         };

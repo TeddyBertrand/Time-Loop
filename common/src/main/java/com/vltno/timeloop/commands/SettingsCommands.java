@@ -157,8 +157,9 @@ public class SettingsCommands {
         int newTicks;
         try {
             newTicks = CommandUtils.parseDurationToTicks(durationStr);
-            if (newTicks < 20) {
-                context.getSource().sendFailure(Component.literal("Duration must be at least 1 second (20 ticks)."));
+            // Each loop change takes real time and adds a ghost, so very short loops are refused.
+            if (newTicks < 5) {
+                context.getSource().sendFailure(Component.literal("Duration must be at least 250ms (5 ticks)."));
                 return 0;
             }
         } catch (IllegalArgumentException e) {
