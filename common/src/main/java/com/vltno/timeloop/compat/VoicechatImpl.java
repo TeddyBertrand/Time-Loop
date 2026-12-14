@@ -4,6 +4,7 @@ import com.vltno.timeloop.PlayerData;
 import com.vltno.timeloop.TimeLoop;
 import com.vltno.timeloop.compat.voicechat.AudioPersistence;
 import com.vltno.timeloop.compat.voicechat.AudioUtils;
+import com.vltno.timeloop.compat.voicechat.Sentences;
 import com.vltno.timeloop.compat.voicechat.TimedAudioFrame;
 import com.vltno.timeloop.compat.voicechat.VoiceSlots;
 import de.maxhenkel.voicechat.api.*;
@@ -23,10 +24,8 @@ import java.util.function.DoubleSupplier;
  * All methods are static and guard on {@link TimeLoop#voiceChatLoaded}. When SVC
  * is not installed, every public method is a safe no-op.
  * <p>
- * Voice playback decodes Opus frames into PCM, extracts speech regions
- * (contiguous non-silent sections), and schedules per-region
- * {@link AudioPlayer AudioPlayers} so the SVC speaker icon only appears
- * during actual speech.
+ * Recorded voice stays Opus-compressed. Sentences are found from the packets' tick stamps, and each
+ * packet is decoded only at the moment it is played.
  */
 public final class VoicechatImpl {
 
@@ -51,7 +50,7 @@ public final class VoicechatImpl {
     private static final AtomicLong skippedRegions = new AtomicLong();
     private static final AtomicLong decodedBytes = new AtomicLong();
 
-    /** {pending regions, players now playing, channels opened so far, PCM bytes decoded so far, regions skipped} */
+    /** {pending regions, players now playing, channels opened so far, audio bytes decoded so far, sentences skipped} */
     public static long[] perfStats() {
         long playing = players.values().stream().filter(AudioPlayer::isPlaying).count();
         return new long[] {scheduledRegions.size(), playing, channelsOpened.get(), decodedBytes.get(),
@@ -64,32 +63,6 @@ public final class VoicechatImpl {
     private static final int MAX_VOICES = 32;
 
     private static final VoiceSlots<AudioChannel> voiceSlots = new VoiceSlots<>(MAX_VOICES);
-
-    private static volatile ExecutorService decodePool = createDecodePool();
-
-    private static ExecutorService createDecodePool() {
-        return Executors.newFixedThreadPool(Math.max(2,
-                Runtime.getRuntime().availableProcessors() / 2),
-                r -> {
-                    Thread t = new Thread(r, "TimeLoop-VoiceDecode");
-                    t.setDaemon(true);
-                    return t;
-                });
-    }
-
-    private static ExecutorService getDecodePool() {
-        ExecutorService pool = decodePool;
-        if (pool == null || pool.isShutdown()) {
-            synchronized (VoicechatImpl.class) {
-                pool = decodePool;
-                if (pool == null || pool.isShutdown()) {
-                    pool = createDecodePool();
-                    decodePool = pool;
-                }
-            }
-        }
-        return pool;
-    }
 
     /* ------------- INIT ------------- */
 
@@ -124,9 +97,9 @@ public final class VoicechatImpl {
      * each iteration consumes, and we can assign the correct entity to each
      * {@code (iteration, segment)} pair.
      * <p>
-     * Decoded PCM is split into speech regions (contiguous non-silent sections).
-     * Each region is scheduled to start its own {@link AudioPlayer} at the
-     * appropriate tick so the SVC speaker icon only appears during actual speech.
+     * Each segment is split into sentences, and each sentence is scheduled to start its
+     * own {@link AudioPlayer} at the appropriate tick so the SVC speaker icon only
+     * appears during actual speech.
      *
      * @param data              the player whose voice recordings should play
      * @param entities          pre-assigned mocap FakePlayer entities in scene order
@@ -200,43 +173,20 @@ public final class VoicechatImpl {
                 segmentEntities.size(), data.getName(), entities.size(), entityIndex
         );
 
-        // Now decode and schedule each segment with its correct entity
+        // Schedule each sentence of each segment with its correct entity
         for (SegmentEntity se : segmentEntities) {
-            final int iter = se.iter;
-            final int seg = se.seg;
-            final net.minecraft.world.entity.Entity assignedEntity = se.entity;
-
-            List<TimedAudioFrame> frames = data.getAudio(iter).get(seg);
+            List<TimedAudioFrame> frames = data.getAudio(se.iter).get(se.seg);
             if (frames == null || frames.isEmpty()) continue;
 
-            getDecodePool().execute(() -> {
-                short[] pcm = decodeSegment(frames, data, iter, seg);
-                if (pcm == null || pcm.length == 0) return;
-
-                // Extract speech regions from the decoded PCM
-                List<SpeechRegion> regions = extractSpeechRegions(pcm);
-
-                TimeLoop.LOOP_LOGGER.debug(
-                        "[Voice] {} speech regions for {} i{} s{} -> entity {}",
-                        regions.size(), data.getName(), iter, seg,
-                        assignedEntity != null ? assignedEntity.level().dimension().identifier() : "null"
-                );
-
-                // Schedule each speech region to start at the right tick
-                TimeLoop.server.execute(() -> {
-                    for (int ri = 0; ri < regions.size(); ri++) {
-                        SpeechRegion region = regions.get(ri);
-                        int startTick = region.startSample / SAMPLES_PER_TICK;
-                        String key = key(data.getName(), iter, seg) + "|" + ri;
-
-                        scheduledRegions.add(new ScheduledSpeechRegion(
-                                key, data, iter, seg, ri,
-                                region.pcm, assignedEntity,
-                                iterationStartTick, startTick
-                        ));
-                    }
-                });
-            });
+            List<Sentences.Sentence> sentences = Sentences.split(frames);
+            for (int si = 0; si < sentences.size(); si++) {
+                Sentences.Sentence sentence = sentences.get(si);
+                scheduledRegions.add(new ScheduledSpeechRegion(
+                        key(data.getName(), se.iter, se.seg) + "|" + si, data, se.iter, se.seg,
+                        sentence.packets(), se.entity,
+                        iterationStartTick, sentence.startTick()
+                ));
+            }
         }
     }
 
@@ -257,84 +207,6 @@ public final class VoicechatImpl {
             }
         }
         return -1;
-    }
-
-    /* ------------- DECODING ------------- */
-
-    /**
-     * Decodes a list of timed Opus frames into a full-duration PCM buffer.
-     * <p>
-     * Each frame carries the server tick at which it was captured.
-     * Within continuous speech (consecutive ticks with audio), frames are
-     * placed <b>contiguously</b> (back-to-back) so there are no intra-speech
-     * silence pops.  The tick is used only to position the <i>start</i> of
-     * each speech burst; a new burst begins whenever there is a gap of one
-     * or more ticks with no frames.
-     * <p>
-     * Gaps between speech bursts remain as zero-filled silence.
-     */
-    private static short[] decodeSegment(List<TimedAudioFrame> frames,
-                                  PlayerData data,
-                                  int iter,
-                                  int seg) {
-        // Find the maximum tick in the frames to properly size the buffer
-        int maxTick = TimeLoop.loopLengthTicks;
-        for (TimedAudioFrame frame : frames) {
-            if (frame.tick() > maxTick) {
-                maxTick = frame.tick();
-            }
-        }
-
-        // Buffer sized to the max duration + 1 tick of padding
-        int bufferSamples = (maxTick + 1) * SAMPLES_PER_TICK;
-        short[] pcm = new short[bufferSamples];
-        decodedBytes.addAndGet(bufferSamples * (long) Short.BYTES);
-
-        OpusDecoder decoder = serverApi.createDecoder();
-        try {
-            int writeHead   = -1;   // next sample position to write at
-            int prevTick    = -1;   // tick of the previous frame
-            int framesPlaced = 0;
-
-            for (TimedAudioFrame frame : frames) {
-                int tickStart = frame.tick() * SAMPLES_PER_TICK;
-
-                if (writeHead < 0 || frame.tick() > prevTick + 1) {
-                    // First frame ever, or a silence gap (skipped tick) -
-                    // jump the write head to this tick's start position.
-                    writeHead = tickStart;
-                }
-                // else: same tick or next consecutive tick -
-                //        keep writeHead where it is (contiguous placement).
-
-                prevTick = frame.tick();
-
-                // Bounds check
-                if (writeHead + FRAME_SIZE > pcm.length) continue;
-
-                short[] decoded = decoder.decode(frame.opus());
-                System.arraycopy(decoded, 0, pcm, writeHead,
-                        Math.min(decoded.length, FRAME_SIZE));
-                writeHead += FRAME_SIZE;
-                framesPlaced++;
-            }
-
-            TimeLoop.LOOP_LOGGER.debug(
-                    "[Voice] Decoded {}/{} frames for {} i{} s{}",
-                    framesPlaced, frames.size(), data.getName(), iter, seg
-            );
-
-            return pcm;
-
-        } catch (Exception e) {
-            TimeLoop.LOOP_LOGGER.error(
-                    "[Voice] Decode failed for {} i{} s{}",
-                    data.getName(), iter, seg, e
-            );
-            return null;
-        } finally {
-            decoder.close();
-        }
     }
 
     /* ------------- VOICE DISTANCE ------------ */
@@ -359,58 +231,8 @@ public final class VoicechatImpl {
 
     /* ------------- CONSTANTS ------------- */
 
-    // 48 kHz · 50 ms/tick = 2400 samples per tick
-    private static final int SAMPLES_PER_TICK = 2400;
-    // Each Opus frame = 20 ms = 960 samples
+    // Each Opus frame = 20 ms at 48 kHz = 960 samples
     private static final int FRAME_SIZE = 960;
-    // Minimum consecutive silent frames to split speech regions
-    private static final int SILENCE_GAP_FRAMES = 5; // ~100ms
-
-    /* ------------- SPEECH REGION EXTRACTION ------------- */
-
-    /** A contiguous block of non-silent PCM audio and its position in the full buffer. */
-    private record SpeechRegion(int startSample, short[] pcm) {}
-
-    /**
-     * Scans a full-duration PCM buffer and extracts contiguous speech regions.
-     * A speech region begins at the first non-silent frame and ends after
-     * {@link #SILENCE_GAP_FRAMES} consecutive silent frames.
-     */
-    private static List<SpeechRegion> extractSpeechRegions(short[] fullPcm) {
-        List<SpeechRegion> regions = new ArrayList<>();
-        int regionStart = -1;
-        int silentCount = 0;
-        int lastNonSilentEnd = 0;
-
-        for (int i = 0; i + FRAME_SIZE <= fullPcm.length; i += FRAME_SIZE) {
-            boolean silent = true;
-            for (int j = i; j < i + FRAME_SIZE; j++) {
-                if (fullPcm[j] != 0) { silent = false; break; }
-            }
-
-            if (!silent) {
-                if (regionStart < 0) regionStart = i;
-                silentCount = 0;
-                lastNonSilentEnd = i + FRAME_SIZE;
-            } else if (regionStart >= 0) {
-                silentCount++;
-                if (silentCount >= SILENCE_GAP_FRAMES) {
-                    short[] regionPcm = new short[lastNonSilentEnd - regionStart];
-                    System.arraycopy(fullPcm, regionStart, regionPcm, 0, regionPcm.length);
-                    regions.add(new SpeechRegion(regionStart, regionPcm));
-                    regionStart = -1;
-                    silentCount = 0;
-                }
-            }
-        }
-        // Flush trailing region
-        if (regionStart >= 0) {
-            short[] regionPcm = new short[lastNonSilentEnd - regionStart];
-            System.arraycopy(fullPcm, regionStart, regionPcm, 0, regionPcm.length);
-            regions.add(new SpeechRegion(regionStart, regionPcm));
-        }
-        return regions;
-    }
 
     /* ------------- CHANNEL START ------------- */
 
@@ -460,7 +282,9 @@ public final class VoicechatImpl {
         }
         channel.setCategory(LOOP_CATEGORY.getId());
 
-        AudioPlayer player = createSimpleAudioPlayer(channel, region.pcm, ghost);
+        OpusDecoder decoder = serverApi.createDecoder();
+        AudioPlayer player = createStreamingAudioPlayer(channel, decoder, region.packets, ghost);
+        player.setOnStopped(decoder::close);
         players.put(region.key, player);
         player.startPlaying();
         slot.occupy(player::isPlaying, player::stopPlaying, distance);
@@ -491,27 +315,32 @@ public final class VoicechatImpl {
     }
 
     /**
-     * Creates a simple AudioPlayer that feeds PCM frames sequentially until
-     * exhausted. No tick-gating - the region is started at the right tick by
-     * {@link #onTick()}, and the AudioPlayer runs at its native rate.
+     * Creates an AudioPlayer that decodes one packet each time it needs the next 20 ms of audio.
+     * The sentence is started at the right tick by {@link #onTick()}, and the AudioPlayer runs at
+     * its native rate from there.
      *
      * @param channel     the SVC audio channel
-     * @param regionPcm   trimmed PCM containing only the speech audio
+     * @param decoder     decoder used by this sentence only; the caller closes it when playback stops
+     * @param packets     Opus packets of the sentence, null meaning 20 ms of silence
      * @param boundEntity the mocap entity (for game event emission), or null
      */
-    private static AudioPlayer createSimpleAudioPlayer(AudioChannel channel, short[] regionPcm,
-                                                net.minecraft.world.entity.Entity boundEntity) {
+    private static AudioPlayer createStreamingAudioPlayer(AudioChannel channel, OpusDecoder decoder,
+                                                          List<byte[]> packets,
+                                                          net.minecraft.world.entity.Entity boundEntity) {
         final int[] cursor = {0};
 
         return serverApi.createAudioPlayer(
                 channel,
                 serverApi.createEncoder(),
                 () -> {
-                    if (cursor[0] + FRAME_SIZE > regionPcm.length) return null; // done
+                    if (cursor[0] >= packets.size()) return null; // done
 
-                    short[] out = new short[FRAME_SIZE];
-                    System.arraycopy(regionPcm, cursor[0], out, 0, FRAME_SIZE);
-                    cursor[0] += FRAME_SIZE;
+                    byte[] packet = packets.get(cursor[0]++);
+                    if (packet == null) return new short[FRAME_SIZE];
+
+                    // The player only accepts frames of exactly this size.
+                    short[] out = Arrays.copyOf(decoder.decode(packet), FRAME_SIZE);
+                    decodedBytes.addAndGet(FRAME_SIZE * (long) Short.BYTES);
 
                     if (boundEntity != null && TimeLoop.voiceInteractionEnabled
                             && AudioUtils.isAboveThreshold(out, TimeLoop.voiceInteractionThresholdDb)) {
@@ -665,8 +494,6 @@ public final class VoicechatImpl {
     public static void shutdown() {
         if (!TimeLoop.voiceChatLoaded) return;
         stopPlayback(null);
-        ExecutorService pool = decodePool;
-        if (pool != null) pool.shutdown();
         AudioPersistence.shutdown();
         voiceSlots.clear();
         TimeLoop.LOOP_LOGGER.info("[Voice] VoicechatImpl shut down.");
@@ -700,11 +527,11 @@ public final class VoicechatImpl {
     }
 
     /**
-     * A decoded speech region waiting to be started at the right tick.
+     * A sentence waiting to be started at the right tick.
      */
     private record ScheduledSpeechRegion(
-            String key, PlayerData data, int iter, int seg, int regionIndex,
-            short[] pcm, net.minecraft.world.entity.Entity entity,
+            String key, PlayerData data, int iter, int seg,
+            List<byte[]> packets, net.minecraft.world.entity.Entity entity,
             int iterationStartTick, int regionStartTick
     ) {}
 }
