@@ -247,8 +247,9 @@ public class TimeLoop {
 		});
 
 		// Start mocap scene + voice playback for all players
+		GhostData.release();
 		long playbackStart = System.nanoTime();
-		startPlaybackForAllPlayers();
+		PerfLog.sampleRestart(TimeLoop::startPlaybackForAllPlayers);
 		long playbackNanos = System.nanoTime() - playbackStart;
 
 		config.loopIteration = loopIteration;
@@ -463,6 +464,7 @@ public class TimeLoop {
 			PlaybackManager.stopAll(CommandOutput.DUMMY, null);
             VoicechatCompat.stopPlayback(null);
 			VoicechatInteractionCompat.clearCooldowns();
+			GhostData.release();
 			config.save();
 			LOOP_LOGGER.info("Loop stopped!");
 		}
@@ -519,6 +521,7 @@ public class TimeLoop {
 			}
 		});
 
+		GhostData.track();
 		playbackStartedThisIteration = true;
 	}
 
