@@ -1,5 +1,6 @@
 package com.vltno.timeloop.events;
 
+import com.vltno.timeloop.PerfLog;
 import com.vltno.timeloop.TimeLoop;
 import com.vltno.timeloop.compat.VoicechatCompat;
 
@@ -21,6 +22,7 @@ public class TickEvent {
         // to schedule speech regions. SLEEP/DEATH modes still need both.
         TimeLoop.tickCounter++;
         VoicechatCompat.onTick();
+        PerfLog.onTick();
 
         // Loop-type-specific iteration triggers
         switch (TimeLoop.loopType) {

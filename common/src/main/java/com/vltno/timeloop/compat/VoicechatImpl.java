@@ -5,12 +5,16 @@ import com.vltno.timeloop.TimeLoop;
 import com.vltno.timeloop.compat.voicechat.AudioPersistence;
 import com.vltno.timeloop.compat.voicechat.AudioUtils;
 import com.vltno.timeloop.compat.voicechat.TimedAudioFrame;
+import com.vltno.timeloop.compat.voicechat.VoiceSlots;
 import de.maxhenkel.voicechat.api.*;
 import de.maxhenkel.voicechat.api.audiochannel.*;
 import de.maxhenkel.voicechat.api.opus.OpusDecoder;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.phys.Vec3;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.DoubleSupplier;
 
 /**
  * Integration with <a href="https://github.com/henkelmax/simple-voice-chat">Simple Voice Chat</a>
@@ -41,6 +45,26 @@ public final class VoicechatImpl {
     private static final List<ScheduledSpeechRegion> scheduledRegions =
             Collections.synchronizedList(new ArrayList<>());
 
+    /* ------------- PERF COUNTERS ------------- */
+
+    private static final AtomicLong channelsOpened = new AtomicLong();
+    private static final AtomicLong skippedRegions = new AtomicLong();
+    private static final AtomicLong decodedBytes = new AtomicLong();
+
+    /** {pending regions, players now playing, channels opened so far, PCM bytes decoded so far, regions skipped} */
+    public static long[] perfStats() {
+        long playing = players.values().stream().filter(AudioPlayer::isPlaying).count();
+        return new long[] {scheduledRegions.size(), playing, channelsOpened.get(), decodedBytes.get(),
+                skippedRegions.get()};
+    }
+
+    /* ------------- VOICE SLOTS ------------- */
+
+    /** Most ghosts that can be heard at once. Well under the client's limit of audio sources. */
+    private static final int MAX_VOICES = 32;
+
+    private static final VoiceSlots<AudioChannel> voiceSlots = new VoiceSlots<>(MAX_VOICES);
+
     private static volatile ExecutorService decodePool = createDecodePool();
 
     private static ExecutorService createDecodePool() {
@@ -70,6 +94,8 @@ public final class VoicechatImpl {
     /* ------------- INIT ------------- */
 
     public static void initCategory() {
+        // Channels from a previous voice chat server cannot be used on this one.
+        voiceSlots.clear();
         LOOP_CATEGORY = serverApi.volumeCategoryBuilder()
                 .setId("timeloop_voice")
                 .setName("Time Loop Voices")
@@ -262,6 +288,7 @@ public final class VoicechatImpl {
         // Buffer sized to the max duration + 1 tick of padding
         int bufferSamples = (maxTick + 1) * SAMPLES_PER_TICK;
         short[] pcm = new short[bufferSamples];
+        decodedBytes.addAndGet(bufferSamples * (long) Short.BYTES);
 
         OpusDecoder decoder = serverApi.createDecoder();
         try {
@@ -388,75 +415,79 @@ public final class VoicechatImpl {
     /* ------------- CHANNEL START ------------- */
 
     /**
-     * Starts an {@link EntityAudioChannel} for a single speech region.
-     * The AudioPlayer feeds only the region's PCM (no silence padding),
-     * so the SVC speaker icon only appears during actual speech.
+     * Plays one speech region on a borrowed voice slot.
+     * <p>
+     * The channel follows the ghost and shows the SVC speaker icon. Without a ghost entity, or when
+     * {@link TimeLoop#showPlayerVoiceIcon} is off, a channel at a fixed position is used instead.
+     * <p>
+     * The slot's channel objects are reused: the client ignores packets numbered lower than ones it
+     * has already received on a channel ID, and only the channel object keeps that numbering going.
      */
-    private static void startRegionEntityChannel(String key, short[] regionPcm,
-                                          net.minecraft.world.entity.Entity mcEntity) {
-        de.maxhenkel.voicechat.api.Entity svcEntity = serverApi.fromEntity(mcEntity);
-        EntityAudioChannel channel = serverApi.createEntityAudioChannel(
-                UUID.randomUUID(), svcEntity
-        );
+    private static void startRegion(VoiceSlots.Slot<AudioChannel> slot, ScheduledSpeechRegion region,
+                                    DoubleSupplier distance) {
+        net.minecraft.world.entity.Entity ghost = region.entity;
+        AudioChannel channel;
+
+        if (ghost != null && TimeLoop.showPlayerVoiceIcon) {
+            de.maxhenkel.voicechat.api.Entity svcEntity = serverApi.fromEntity(ghost);
+            EntityAudioChannel entityChannel = (EntityAudioChannel) slot.channel("entity",
+                    () -> counted(serverApi.createEntityAudioChannel(UUID.randomUUID(), svcEntity)));
+            if (entityChannel != null) {
+                entityChannel.updateEntity(svcEntity);
+                entityChannel.setDistance(getVoiceDistance());
+            }
+            channel = entityChannel;
+        } else {
+            // The ghost may be in the Nether or End if its recording was split across dimensions.
+            ServerLevel mcLevel = (ghost != null && ghost.level() instanceof ServerLevel sl)
+                    ? sl : TimeLoop.serverLevel;
+            Vec3 at = ghostPosition(region);
+            Position position = serverApi.createPosition(at.x, at.y, at.z);
+            // A locational channel is tied to its level, so each slot keeps one per dimension.
+            LocationalAudioChannel locationalChannel = (LocationalAudioChannel) slot.channel(mcLevel.dimension(),
+                    () -> counted(serverApi.createLocationalAudioChannel(
+                            UUID.randomUUID(), serverApi.fromServerLevel(mcLevel), position)));
+            if (locationalChannel != null) {
+                locationalChannel.updateLocation(position);
+                locationalChannel.setDistance(getVoiceDistance());
+            }
+            channel = locationalChannel;
+        }
+
         if (channel == null) {
-            TimeLoop.LOOP_LOGGER.warn("[Voice] Failed to create EntityAudioChannel for key={}", key);
+            TimeLoop.LOOP_LOGGER.warn("[Voice] Failed to create an audio channel for key={}", region.key);
             return;
         }
         channel.setCategory(LOOP_CATEGORY.getId());
-        channel.setDistance(getVoiceDistance());
 
-        AudioPlayer player = createSimpleAudioPlayer(channel, regionPcm, mcEntity);
-        players.put(key, player);
+        AudioPlayer player = createSimpleAudioPlayer(channel, region.pcm, ghost);
+        players.put(region.key, player);
         player.startPlaying();
+        slot.occupy(player::isPlaying, player::stopPlaying, distance);
     }
 
-    /**
-     * Starts a {@link LocationalAudioChannel} for a speech region.
-     * Used as a fallback when no entity is available, or when
-     * {@link TimeLoop#showPlayerVoiceIcon} is {@code false} (to play audio
-     * at the entity's position without showing the SVC speaker icon).
-     *
-     * @param key             the unique key for this region
-     * @param regionPcm       trimmed PCM containing only the speech audio
-     * @param data            the player data (used for position lookup when entity is null)
-     * @param iter            the iteration index
-     * @param seg             the segment index
-     * @param regionStartTick the start tick of this region within the iteration
-     * @param boundEntity     the mocap entity (for position + game event emission), or null
-     */
-    private static void startRegionLocationalChannel(String key, short[] regionPcm,
-                                              PlayerData data, int iter, int seg,
-                                              int regionStartTick,
-                                              net.minecraft.world.entity.Entity boundEntity) {
-        // Resolve the level from the bound entity's dimension (it may be in the
-        // Nether/End if the recording was split across dimensions). Fall back to
-        // the overworld if no entity is available.
-        ServerLevel mcLevel = (boundEntity != null && boundEntity.level() instanceof ServerLevel sl)
-                ? sl : TimeLoop.serverLevel;
-        de.maxhenkel.voicechat.api.ServerLevel level =
-                serverApi.fromServerLevel(mcLevel);
+    private static <T> T counted(T channel) {
+        if (channel != null) channelsOpened.incrementAndGet();
+        return channel;
+    }
 
-        double px, py, pz;
-        if (boundEntity != null) {
-            px = boundEntity.getX();
-            py = boundEntity.getY();
-            pz = boundEntity.getZ();
-        } else {
-            var pos = data.getPosition(iter, seg, regionStartTick);
-            px = pos != null ? pos.x : 0;
-            py = pos != null ? pos.y : 0;
-            pz = pos != null ? pos.z : 0;
+    private static Vec3 ghostPosition(ScheduledSpeechRegion region) {
+        if (region.entity != null) return region.entity.position();
+        Vec3 recorded = region.data.getPosition(region.iter, region.seg, region.regionStartTick);
+        return recorded != null ? recorded : Vec3.ZERO;
+    }
+
+    /** Distance in blocks from a region's ghost to the closest real player in the same dimension. */
+    private static double distanceToListener(ScheduledSpeechRegion region) {
+        Vec3 from = ghostPosition(region);
+        var level = region.entity != null ? region.entity.level() : TimeLoop.serverLevel;
+        double nearest = Double.MAX_VALUE;
+        for (net.minecraft.server.level.ServerPlayer player : TimeLoop.server.getPlayerList().getPlayers()) {
+            if (player.level() == level) {
+                nearest = Math.min(nearest, player.position().distanceTo(from));
+            }
         }
-
-        LocationalAudioChannel channel = serverApi.createLocationalAudioChannel(
-                UUID.randomUUID(), level, serverApi.createPosition(px, py, pz)
-        );
-        channel.setCategory(LOOP_CATEGORY.getId());
-        channel.setDistance(getVoiceDistance());
-
-        AudioPlayer player = createSimpleAudioPlayer(channel, regionPcm, boundEntity);
-        players.put(key, player);
-        player.startPlaying();
+        return nearest;
     }
 
     /**
@@ -519,21 +550,24 @@ public final class VoicechatImpl {
             snapshot = new ArrayList<>(scheduledRegions);
         }
 
+        List<ScheduledSpeechRegion> due = new ArrayList<>();
         for (ScheduledSpeechRegion region : snapshot) {
-            int elapsed = currentTick - region.iterationStartTick;
-            if (elapsed >= region.regionStartTick) {
+            if (currentTick - region.iterationStartTick >= region.regionStartTick) due.add(region);
+        }
+        // Nearest first, so they are the ones to get the free slots.
+        due.sort(Comparator.comparingDouble(VoicechatImpl::distanceToListener));
+
+        for (ScheduledSpeechRegion region : due) {
+            VoiceSlots.Slot<AudioChannel> slot = voiceSlots.findFree();
+            if (slot != null) {
                 scheduledRegions.remove(region);
-                if (region.entity != null && TimeLoop.showPlayerVoiceIcon) {
-                    // Entity channel - audio follows entity, speaker icon visible
-                    startRegionEntityChannel(region.key, region.pcm, region.entity);
-                } else {
-                    // Locational channel - no speaker icon; positioned at entity
-                    // (or fallback position if entity is null)
-                    startRegionLocationalChannel(region.key, region.pcm,
-                            region.data, region.iter, region.seg,
-                            region.regionStartTick, region.entity);
-                }
+                startRegion(slot, region, () -> distanceToListener(region));
+            } else if (!voiceSlots.evictFartherThan(distanceToListener(region))) {
+                // Every slot holds a voice at least as close: this one is not heard.
+                scheduledRegions.remove(region);
+                skippedRegions.incrementAndGet();
             }
+            // Otherwise a farther voice was just stopped: try again next tick.
         }
     }
 
@@ -634,6 +668,7 @@ public final class VoicechatImpl {
         ExecutorService pool = decodePool;
         if (pool != null) pool.shutdown();
         AudioPersistence.shutdown();
+        voiceSlots.clear();
         TimeLoop.LOOP_LOGGER.info("[Voice] VoicechatImpl shut down.");
     }
 

@@ -164,10 +164,12 @@ public class TimeLoop {
             return;
         }
 		LOOP_LOGGER.info("Starting iteration {} of loop", loopIteration);
+		long loopChangeStart = System.nanoTime();
 		// Save voice audio to disk before advancing the iteration
 		VoicechatCompat.saveAudio();
 		saveRecordings();
 		removeOldSceneEntries();
+		long saveNanos = System.nanoTime() - loopChangeStart;
 		PlaybackManager.stopAll(CommandOutput.DUMMY, null);
         VoicechatCompat.stopPlayback(null);
 		playbackStartedThisIteration = false;
@@ -245,11 +247,14 @@ public class TimeLoop {
 		});
 
 		// Start mocap scene + voice playback for all players
+		long playbackStart = System.nanoTime();
 		startPlaybackForAllPlayers();
+		long playbackNanos = System.nanoTime() - playbackStart;
 
 		config.loopIteration = loopIteration;
 		config.save();
 		LOOP_LOGGER.info("Completed loop iteration {}", loopIteration - 1);
+		PerfLog.onLoopChange(saveNanos, playbackNanos, System.nanoTime() - loopChangeStart);
 	}
 
 	/**

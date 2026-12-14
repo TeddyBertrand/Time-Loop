@@ -22,6 +22,11 @@ public final class VoicechatCompat {
         VoicechatImpl.onStartPlayback(data, entities, sceneElementNames);
     }
 
+    public static long[] perfStats() {
+        if (!TimeLoop.voiceChatLoaded) return new long[5];
+        return VoicechatImpl.perfStats();
+    }
+
     public static void onTick() {
         if (!TimeLoop.voiceChatLoaded) return;
         VoicechatImpl.onTick();
